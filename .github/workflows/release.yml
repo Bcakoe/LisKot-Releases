@@ -1,0 +1,101 @@
+name: Verify and publish LisKot
+on:
+  push:
+    branches: [main]
+    paths: ['delivery.json']
+permissions:
+  contents: write
+concurrency: android-release
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      GH_REPO: Bcakoe/LisKot-Releases
+    steps:
+      - name: Request a sealed delivery of the two approved files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          gh api "repos/$GH_REPO/contents/delivery.json?ref=$GITHUB_SHA" --jq .content | base64 -d > manifest.json
+          openssl req -x509 -newkey rsa:3072 -nodes -days 1 -subj '/CN=LisKot-Delivery' -keyout "$RUNNER_TEMP/transit.key" -out public.pem 2>/dev/null
+          gh api "repos/$GH_REPO/contents/requests/$GITHUB_RUN_ID.pem" --method PUT -f message="Request delivery $GITHUB_RUN_ID" -f content="$(base64 -w0 public.pem)" --silent
+          for i in {1..125}; do
+            if gh api "repos/$GH_REPO/contents/requests/$GITHUB_RUN_ID.cms" --jq .content 2>/dev/null | base64 -d > response && test -s response; then break; fi
+            sleep 6
+          done
+          test -s response
+          openssl cms -decrypt -inform DER -in response -recip public.pem -inkey "$RUNNER_TEMP/transit.key" -out "$RUNNER_TEMP/files.json"
+          rm -f "$RUNNER_TEMP/transit.key"
+      - name: Fetch only the approved APK and source archive
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os,json,urllib.parse,urllib.request,shutil
+          m=json.load(open('manifest.json'))
+          urls=json.load(open(os.environ["RUNNER_TEMP"]+'/files.json'))
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          client=urllib.request.build_opener(NoRedirect)
+          for suffix in ('.apk','-source.tar.gz'):
+              name='LisKot-'+m['version']+suffix
+              u=urls[name]
+              parts=urllib.parse.urlparse(u)
+              assert parts.scheme=='https' and parts.netloc=='release-assets.githubusercontent.com'
+              try:
+                  with client.open(u,timeout=90) as r,open(name,'xb') as f:shutil.copyfileobj(r,f)
+              except Exception:raise SystemExit('Download failed')
+          PY
+      - name: Check identity and publish atomically
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/build-tools/36.0.0:$PATH"
+          v=$(jq -er .version manifest.json)
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          code=$(jq -er .code manifest.json)
+          [[ "$code" =~ ^[1-9][0-9]*$ ]]
+          tag=v$v
+          apk=LisKot-$v.apk
+          src=LisKot-$v-source.tar.gz
+          for name in "$apk" "$src"; do
+            field=apk
+            if [[ $name == "$src" ]]; then field=archive; fi
+            hash=$(jq -er ".$field" manifest.json)
+            [[ $hash =~ ^[a-f0-9]{64}$ ]]
+            echo "$hash  $name" | sha256sum -c -
+          done
+          apksigner verify --verbose --print-certs "$apk" > cert.txt
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 8b40ea7100cfed9c8c84938bfc1d6b59136135e6c2e686e34f9280b2f163e243' cert.txt
+          grep -Fx 'Number of signers: 1' cert.txt
+          aapt dump badging "$apk" > app.txt
+          grep -F "package: name='com.liskot.app' versionCode='$code' versionName='$v' " app.txt
+          tar tzf "$src" > files.txt
+          grep -F '/LICENSE.txt' files.txt
+          if grep -Ei '(^|/)(\.git/|\.env$|local.properties$|signing/)|\.(pk8|p12|jks|keystore|pem|key|lkb)$' files.txt; then exit 1; fi
+          jq -er .notes manifest.json > notes.md
+          sha256sum "$apk" "$src" > SHA256SUMS.txt
+          gh api "repos/$GH_REPO/releases?per_page=100" > existing.json
+          if jq -e --arg t "$tag" 'any(.[]; .tag_name==$t and (.draft|not))' existing.json >/dev/null; then
+            echo "Already published. Checking assets."
+          else
+            latest=$(jq -r '[.[]|select(.draft==false and .prerelease==false)|.tag_name]|first // "v0.0.0"' existing.json)
+            test "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag"
+            if ! jq -e --arg t "$tag" 'any(.[]; .tag_name==$t and .draft)' existing.json >/dev/null; then
+              gh release create "$tag" --draft --title "LisKot $v · Android ARM64" --notes-file notes.md
+            fi
+            gh release upload "$tag" "$apk" "$src" SHA256SUMS.txt --clobber
+            gh release view "$tag" --json assets > draft.json
+            for f in "$apk" "$src" SHA256SUMS.txt; do
+              jq -e --arg name "$f" --arg digest "sha256:$(sha256sum "$f"|cut -d' ' -f1)" 'any(.assets[]; .name==$name and .digest==$digest)' draft.json
+            done
+            gh release edit "$tag" --draft=false --latest --notes-file notes.md
+          fi
+          gh api "repos/$GH_REPO/releases/tags/$tag" > result.json
+          for f in "$apk" "$src"; do
+            jq -e --arg name "$f" --arg digest "sha256:$(sha256sum "$f"|cut -d' ' -f1)" '(.draft==false and .prerelease==false) and any(.assets[]; .name==$name and .digest==$digest)' result.json
+          done
+          echo "https://github.com/$GH_REPO/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
